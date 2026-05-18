@@ -8,8 +8,12 @@ from __future__ import annotations
 from config.ai import get_anthropic_key, get_openai_key, get_gemini_key, get_chat_provider
 
 _ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-4-6"
+# _ANTHROPIC_DEFAULT_MODEL = "claude-opus-4-7"
+# _OPENAI_DEFAULT_MODEL = "gpt-5.4-mini-2026-03-17"
 _OPENAI_DEFAULT_MODEL = "gpt-5.5"
-_GEMINI_DEFAULT_MODEL = "gemini-3.1-pro-preview"
+# _GEMINI_DEFAULT_MODEL = "gemini-3.1-pro-preview"
+_GEMINI_DEFAULT_MODEL = "gemini-3-flash-preview"
+_TIMEOUT = 120.0
 
 # GEMINI_MODEL=gemini-3-flash-preview
 # GEMINI_MODEL=gemini-3.1-pro-preview
@@ -20,6 +24,20 @@ async def call_llm(
     model: str | None = None,
     max_tokens: int = 10000,
 ) -> str:
+    # TEMP: full prompt dump
+    # print("\n" + "=" * 80)
+    # print("LLM CALL — SYSTEM PROMPT")
+    # print("=" * 80)
+    # print(system or "(none)")
+    # print("=" * 80)
+    # print("LLM CALL — MESSAGES")
+    # print("=" * 80)
+    # for i, m in enumerate(messages):
+    #     print(f"[{i}] role={m.get('role')}")
+    #     print(m.get("content"))
+    #     print("-" * 80)
+    # print("=" * 80 + "\n")
+
     provider = get_chat_provider()
 
     if provider == "anthropic":
@@ -38,11 +56,11 @@ async def _call_anthropic(
     model: str,
     max_tokens: int,
 ) -> str:
-    
+
     print(f"Calling Anthropic with model={model}")
     import anthropic
 
-    client = anthropic.AsyncAnthropic(api_key=get_anthropic_key())
+    client = anthropic.AsyncAnthropic(api_key=get_anthropic_key(), timeout=_TIMEOUT)
 
     kwargs: dict = {
         "model": model,
@@ -73,7 +91,7 @@ async def _call_openai(
 
     from openai import AsyncOpenAI
 
-    client = AsyncOpenAI(api_key=get_openai_key())
+    client = AsyncOpenAI(api_key=get_openai_key(), timeout=_TIMEOUT)
 
     all_messages = []
     if system:
@@ -94,7 +112,7 @@ async def _call_gemini(
     model: str,
     max_tokens: int,
 ) -> str:
-    
+
     print(f"Calling Gemini with model={model}")
 
     from google import genai

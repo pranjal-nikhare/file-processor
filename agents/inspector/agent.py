@@ -1,107 +1,156 @@
+"""
+File Inspector — deterministic, pure-Python, tool-driven.
+
+The Planner emits a File Inspector step in the form:
+    {step_id, agent: "File Inspector", tools: [...], depends_on: [...]}
+No free-text description — the tools list IS the instruction.
+
+This agent:
+  1. Reads step.tools and state.files / state.FileInfoList / state.workspace.
+  2. For each file, maps its extension → FileType, filters tools to those that
+     apply to that type, and dispatches them via agents.inspector.tools.registry.
+  3. Merges each runner's partial dict into the appropriate FileMeta.<type>.
+  4. Writes the FileMeta list into step.step_result and re-confirms state.workspace.
+     state.file_meta is left untouched — it holds the pre-graph initial scan only.
+
+No LLM. No sandbox. Type detection is not redone — utils.file_handler.tools
+has already validated extension vs magic bytes upstream.
+"""
 
 from __future__ import annotations
-import asyncio
-import json
 import logging
-import sys
-import tempfile
 from pathlib import Path
 
-from agents.state import AgentState, PlanStep
-from agents.llm import call_llm
+from agents.state import (
+    AgentState, PlanStep, FileType, FileMeta, FileInfo,
+    ExcelMeta, CsvMeta, PdfMeta, DocxMeta, ImageMeta,
+)
+from agents.inspector.tools.registry import run_tools, tools_for_type
 
 logger = logging.getLogger(__name__)
 
-def _build_user_prompt(
-    file_name: str,
-    step: "PlanStep",
-    state: AgentState,
-) -> str:
-    prompt = f"step_description = {step.description!r}"
 
-    file_info = next(
-        (f for f in state.FileInfoList if f.name == file_name), None
-    )
+# Already-validated extension → FileType.
+_EXT_TO_TYPE: dict[str, FileType] = {
+    "xlsx": FileType.EXCEL_XLSX,
+    "xls":  FileType.EXCEL_XLS,
+    "csv":  FileType.CSV,
+    "pdf":  FileType.PDF,
+    "docx": FileType.DOCX,
+    "jpg":  FileType.IMAGE_JPEG,
+    "jpeg": FileType.IMAGE_JPEG,
+    "png":  FileType.IMAGE_PNG,
+    "tif":  FileType.IMAGE_TIFF,
+    "tiff": FileType.IMAGE_TIFF,
+}
 
-    entry: dict = {"name": file_name}
-    if file_info:
-        entry["extension"] = file_info.extension
-        if file_info.size_bytes is not None:
-            entry["size_bytes"] = file_info.size_bytes
 
-    prompt += "\n\n" + json.dumps({"FileInfoList": [entry]}, indent=2)
+# Which prefix maps to which FileMeta field.
+_PREFIX_TO_META_FIELD = {
+    "excel": "excel",
+    "csv":   "csv",
+    "pdf":   "pdf",
+    "docx":  "docx",
+    "image": "image",
+}
 
-    return prompt
-
+_META_MODELS = {
+    "excel": ExcelMeta,
+    "csv":   CsvMeta,
+    "pdf":   PdfMeta,
+    "docx":  DocxMeta,
+    "image": ImageMeta,
+}
 
 
 class FileInspectorAgent:
 
     async def run(self, state: AgentState, step: PlanStep) -> AgentState:
-        from agents.inspector.prompt import SYSTEM_PROMPT
-
-        files_dir = Path(state.files_dir) if state.files_dir else None
-        if not files_dir or not state.files:
+        if not state.files:
             return state
 
-        inspection_results: list[dict] = []
+        workspace = Path(state.workspace)
+        if not workspace.exists():
+            return state.with_error(
+                f"Inspector: workspace '{workspace}' does not exist"
+            )
 
-        for file_ctx in state.files:
-            file_path = files_dir / file_ctx.file_name
-            if not file_path.exists():
-                logger.warning("FileInspector: file not found at %s — skipping", file_path)
-                continue
+        if not step.tools:
+            return state.with_error(
+                f"Inspector: step {step.step_id} has no tools — "
+                "Planner must specify tools for File Inspector steps"
+            )
 
-            user_msg = _build_user_prompt(file_ctx.file_name, step, state)
+        info_by_name = {fi.name: fi for fi in state.FileInfoList}
+        metas: list[FileMeta] = []
+        for ctx in state.files:
+            path = workspace / ctx.file_name
+            info = info_by_name.get(ctx.file_name)
+            metas.append(self._inspect_one(path, ctx.file_name, info, step.tools))
 
-            try:
-                code = await call_llm(
-                    messages=[{"role": "user", "content": user_msg}],
-                    system=SYSTEM_PROMPT,
-                )
-                code = code.strip().removeprefix("```python").removeprefix("```").removesuffix("```").strip()
-            except Exception as exc:
-                logger.exception("FileInspector: LLM call failed for %s", file_ctx.file_name)
-                inspection_results.append({"file": file_ctx.file_name, "error": str(exc)})
-                continue
-
-            result = await _run_inspection_code(code, file_ctx.file_name)
-            inspection_results.append(result)
-
+        step_result = {"file_meta": [m.model_dump(mode="json") for m in metas]}
         updated_steps = [
-            s.model_copy(update={"step_result": {"inspections": inspection_results}})
+            s.model_copy(update={"step_result": step_result})
             if s.step_id == step.step_id else s
             for s in state.plan.steps
         ]
-        updated_plan = state.plan.model_copy(update={"steps": updated_steps})
-        return state.model_copy(update={"plan": updated_plan})
 
+        return state.model_copy(update={
+            "workspace": str(workspace),
+            "plan": state.plan.model_copy(update={"steps": updated_steps}),
+        })
 
-async def _run_inspection_code(code: str, file_name: str) -> dict:
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, encoding="utf-8") as tmp:
-        tmp.write(code)
-        tmp_path = tmp.name
+    # ── per-file dispatch ─────────────────────────────────────────────
 
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, tmp_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
-        output = stdout.decode("utf-8", errors="replace").strip()
-        if proc.returncode != 0:
-            err = stderr.decode("utf-8", errors="replace").strip()
-            logger.error("FileInspector: script failed for %s: %s", file_name, err)
-            return {"file": file_name, "error": err}
-        return json.loads(output)
-    except asyncio.TimeoutError:
-        proc.kill()
-        return {"file": file_name, "error": "inspection timed out after 60s"}
-    except json.JSONDecodeError as exc:
-        return {"file": file_name, "error": f"invalid JSON output: {exc}", "raw": output}
-    except Exception as exc:
-        logger.exception("FileInspector: unexpected error for %s", file_name)
-        return {"file": file_name, "error": str(exc)}
-    finally:
-        os.unlink(tmp_path)
+    def _inspect_one(
+        self, path: Path, file_name: str,
+        info: FileInfo | None, requested_tools: list[str],
+    ) -> FileMeta:
+        try:
+            size_bytes = path.stat().st_size
+        except OSError as e:
+            return FileMeta(
+                file_name=file_name, file_type=FileType.UNKNOWN, size_bytes=0,
+                is_corrupt=True, warnings=[f"could not stat file: {e}"],
+            )
+
+        if size_bytes == 0:
+            return FileMeta(
+                file_name=file_name, file_type=FileType.UNKNOWN, size_bytes=0,
+                is_corrupt=True, warnings=["file is 0 bytes"],
+            )
+
+        ext = (info.extension if info else path.suffix.lstrip(".")).lower()
+        file_type = _EXT_TO_TYPE.get(ext, FileType.UNKNOWN)
+
+        if file_type is FileType.UNKNOWN:
+            return FileMeta(
+                file_name=file_name, file_type=FileType.UNKNOWN,
+                size_bytes=size_bytes, is_corrupt=False,
+                warnings=[f"unsupported file type: extension '{ext}'"],
+            )
+
+        applicable = tools_for_type(file_type, requested_tools)
+        meta = FileMeta(file_name=file_name, file_type=file_type, size_bytes=size_bytes)
+
+        if not applicable:
+            meta.warnings.append(
+                f"no requested tools apply to file type {file_type.value}"
+            )
+            return meta
+
+        prefix = applicable[0].split(".", 1)[0]
+        fields, warnings, is_corrupt = run_tools(file_type, path, applicable)
+        meta.warnings.extend(warnings)
+        meta.is_corrupt = is_corrupt
+
+        meta_field = _PREFIX_TO_META_FIELD.get(prefix)
+        model_cls = _META_MODELS.get(prefix)
+        if meta_field and model_cls and fields:
+            try:
+                setattr(meta, meta_field, model_cls.model_validate(fields))
+            except Exception as e:
+                logger.exception("Inspector: failed to validate %s meta", prefix)
+                meta.warnings.append(f"meta validation failed: {e}")
+
+        return meta

@@ -60,10 +60,16 @@ async def run(thread: Thread) -> AgentState:
     config  = {"configurable": {"thread_id": thread.thread_id}}
 
     exec_dir = setup_execution_env(initial, thread.user_id)
-    file_info = inspect_execution_files(exec_dir)
+    try:
+        file_info = inspect_execution_files(exec_dir)
+    except ValueError as e:
+        return initial.model_copy(update={
+            "alert": str(e),
+            "status": Status.FAILED,
+        })
     initial = initial.model_copy(update={
         "FileInfoList": file_info,
-        "files_dir": str(exec_dir),
+        "workspace": str(exec_dir),
     })
 
     final_state = None
